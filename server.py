@@ -3,18 +3,11 @@
 
 Endpoints:
   GET  /health  -> 200 {"ok": true, "service": "simmi-token-server", "t": <epoch>}
-  POST /token   -> 200 {"url": "<wss>", "token": "<jwt>", "room": "<room>"}
+  POST /token   -> 200 {"verified": true, "url": "<wss>", "token": "<jwt>", "room": "<room>"}
+                   or  {"verified": false, "transcript": "..."} when X-Simmi-Wake-Verify: 1 fails
                    Requires headers:
                      X-Simmi-Device-Id: <device_id>
                      X-Simmi-Device-Secret: <secret>
-
-Security:
-  - Per-device revocable credentials stored as SHA-256 hashes in SIMMI_DEVICES_JSON
-    (JSON object mapping device_id -> sha256_hex(secret)).
-  - Constant-time hash comparison.
-  - Scoped 15-minute LiveKit room-join JWT for a fresh random room with explicit
-    agent dispatch (SIMMI_AGENT_NAME, default "simmi").
-  - Sliding-window rate limiting per device_id and per client IP.
 """
 from __future__ import annotations
 
@@ -24,23 +17,34 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "").strip()
 LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "").strip()
 LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "").strip()
+DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY", "").strip()
 SIMMI_AGENT_NAME = os.environ.get("SIMMI_AGENT_NAME", "simmi").strip() or "simmi"
 TOKEN_TTL_SECONDS = int(os.environ.get("SIMMI_TOKEN_TTL_SECONDS", "900"))
 
-# Rate limits
-DEVICE_PER_MIN = int(os.environ.get("SIMMI_RL_DEVICE_PER_MIN", "12"))
-DEVICE_PER_HOUR = int(os.environ.get("SIMMI_RL_DEVICE_PER_HOUR", "120"))
-IP_PER_MIN = int(os.environ.get("SIMMI_RL_IP_PER_MIN", "20"))
+DEVICE_PER_MIN = int(os.environ.get("SIMMI_RL_DEVICE_PER_MIN", "20"))
+DEVICE_PER_HOUR = int(os.environ.get("SIMMI_RL_DEVICE_PER_HOUR", "240"))
+IP_PER_MIN = int(os.environ.get("SIMMI_RL_IP_PER_MIN", "30"))
 BAD_AUTH_IP_PER_MIN = int(os.environ.get("SIMMI_RL_BAD_AUTH_PER_MIN", "15"))
+MAX_WAKE_AUDIO_BYTES = 250_000
+
+_WAKE_RE = re.compile(
+    r"\b(simmi|simi|simmy|simy|sinmi|simni|sammy|semi|shimmi|shimi|cimi|seemi)\b"
+    r"|सिम्मी|सिमी|सिमि|सिन्मी|सिन्नी|सैमी|सीमी|सेमी|शिम्मी|शिमी",
+    re.IGNORECASE,
+)
 
 
 def _load_devices() -> dict[str, str]:
@@ -116,8 +120,41 @@ def _mint_jwt(room: str, identity: str) -> str:
     return msg + "." + _b64(sig)
 
 
+def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
+    if not DEEPGRAM_API_KEY:
+        return True, "(no_dg_key)"
+    params = [
+        ("model", "nova-2"),
+        ("language", "hi"),
+        ("punctuate", "false"),
+        ("keywords", "simmi:4"),
+        ("keywords", "simi:4"),
+        ("keywords", "hey simmi:4"),
+    ]
+    url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url,
+        data=wav_bytes,
+        method="POST",
+        headers={
+            "Authorization": f"Token {DEEPGRAM_API_KEY}",
+            "Content-Type": "audio/wav",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            j = json.loads(resp.read().decode("utf-8"))
+        tr = j["results"]["channels"][0]["alternatives"][0].get("transcript", "").strip()
+        ok = bool(_WAKE_RE.search(tr))
+        return ok, tr
+    except Exception as e:
+        sys.stderr.write(f"wake_verify error: {e}\n")
+        sys.stderr.flush()
+        return False, f"err:{type(e).__name__}"
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "simmi-token-server/1.0"
+    server_version = "simmi-token-server/1.1"
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + (fmt % args) + "\n")
@@ -130,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.client_address[0] if self.client_address else "unknown"
 
     def _send(self, code: int, obj: dict, extra_headers: dict[str, str] | None = None) -> None:
-        body = json.dumps(obj).encode("utf-8")
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -155,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/health", "/"):
-            return self._send(200, {"ok": True, "service": "simmi-token-server", "t": int(time.time())})
+            return self._send(200, {"ok": True, "service": "simmi-token-server", "wake_verify": bool(DEEPGRAM_API_KEY), "t": int(time.time())})
         self._send(404, {"error": "not found"})
 
     def do_HEAD(self) -> None:
@@ -188,16 +225,33 @@ class Handler(BaseHTTPRequestHandler):
         if not ok1 or not ok2:
             return self._send(429, {"error": "device_rate_limited"}, {"Retry-After": str(max(r1, r2))})
 
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > MAX_WAKE_AUDIO_BYTES:
+            return self._send(413, {"error": "payload_too_large"})
+        body = self.rfile.read(length) if length > 0 else b""
+
+        transcript = ""
+        if self.headers.get("X-Simmi-Wake-Verify", "") == "1":
+            if len(body) < 1000:
+                return self._send(200, {"verified": False, "transcript": "", "reason": "short_audio"})
+            t0 = time.monotonic()
+            passed, transcript = _verify_wake_wav(body)
+            dt = int((time.monotonic() - t0) * 1000)
+            sys.stderr.write(f"WAKE_VERIFY dev={dev_id} passed={passed} ({dt}ms) tr={transcript!r}\n")
+            sys.stderr.flush()
+            if not passed:
+                return self._send(200, {"verified": False, "transcript": transcript})
+
         if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
             return self._send(500, {"error": "server_misconfigured"})
 
         room = "simmi-" + secrets.token_hex(6)
         identity = f"{dev_id}-{secrets.token_hex(3)}"
         tok = _mint_jwt(room, identity)
-        self._send(200, {"url": LIVEKIT_URL, "token": tok, "room": room})
+        self._send(200, {"verified": True, "transcript": transcript, "url": LIVEKIT_URL, "token": tok, "room": room})
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8095"))
-    print(f"simmi-token-server listening on 0.0.0.0:{port} (devices={len(DEVICES)}, agent={SIMMI_AGENT_NAME})", flush=True)
+    print(f"simmi-token-server listening on 0.0.0.0:{port} (devices={len(DEVICES)}, wake_verify={bool(DEEPGRAM_API_KEY)})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
