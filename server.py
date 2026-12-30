@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""SIMMI LiveKit token server (Python 3 stdlib only, zero external dependencies).
+
+Endpoints:
+  GET  /health  -> 200 {"ok": true, "service": "simmi-token-server", "t": <epoch>}
+  POST /token   -> 200 {"url": "<wss>", "token": "<jwt>", "room": "<room>"}
+                   Requires headers:
+                     X-Simmi-Device-Id: <device_id>
+                     X-Simmi-Device-Secret: <secret>
+
+Security:
+  - Per-device revocable credentials stored as SHA-256 hashes in SIMMI_DEVICES_JSON
+    (JSON object mapping device_id -> sha256_hex(secret)).
+  - Constant-time hash comparison.
+  - Scoped 15-minute LiveKit room-join JWT for a fresh random room with explicit
+    agent dispatch (SIMMI_AGENT_NAME, default "simmi").
+  - Sliding-window rate limiting per device_id and per client IP.
+"""
+from __future__ import annotations
+
+import base64
+import collections
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "").strip()
+LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "").strip()
+LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "").strip()
+SIMMI_AGENT_NAME = os.environ.get("SIMMI_AGENT_NAME", "simmi").strip() or "simmi"
+TOKEN_TTL_SECONDS = int(os.environ.get("SIMMI_TOKEN_TTL_SECONDS", "900"))
+
+# Rate limits
+DEVICE_PER_MIN = int(os.environ.get("SIMMI_RL_DEVICE_PER_MIN", "12"))
+DEVICE_PER_HOUR = int(os.environ.get("SIMMI_RL_DEVICE_PER_HOUR", "120"))
+IP_PER_MIN = int(os.environ.get("SIMMI_RL_IP_PER_MIN", "20"))
+BAD_AUTH_IP_PER_MIN = int(os.environ.get("SIMMI_RL_BAD_AUTH_PER_MIN", "15"))
+
+
+def _load_devices() -> dict[str, str]:
+    raw = os.environ.get("SIMMI_DEVICES_JSON", "").strip()
+    if not raw:
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("SIMMI_DEVICES_JSON must be a JSON object")
+    out: dict[str, str] = {}
+    for k, v in data.items():
+        if isinstance(k, str) and isinstance(v, str) and len(v.strip()) == 64:
+            out[k.strip()] = v.strip().lower()
+    return out
+
+
+DEVICES = _load_devices()
+
+
+class RateLimiter:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+
+    def allow(self, key: str, limit: int, window_s: float) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_s
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry = max(1, int(window_s - (now - q[0])) + 1)
+                return False, retry
+            q.append(now)
+            return True, 0
+
+
+RL = RateLimiter()
+
+
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def _mint_jwt(room: str, identity: str) -> str:
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "video": {
+            "roomJoin": True,
+            "room": room,
+            "canPublish": True,
+            "canSubscribe": True,
+            "canPublishData": True,
+        },
+        "roomConfig": {
+            "emptyTimeout": 60,
+            "departureTimeout": 10,
+            "agents": [{"agentName": SIMMI_AGENT_NAME}],
+        },
+        "sub": identity,
+        "iss": LIVEKIT_API_KEY,
+        "nbf": now - 10,
+        "exp": now + TOKEN_TTL_SECONDS,
+    }
+    msg = (
+        _b64(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+        + "."
+        + _b64(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    )
+    sig = hmac.new(LIVEKIT_API_SECRET.encode("utf-8"), msg.encode("ascii"), hashlib.sha256).digest()
+    return msg + "." + _b64(sig)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "simmi-token-server/1.0"
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + (fmt % args) + "\n")
+        sys.stderr.flush()
+
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _send(self, code: int, obj: dict, extra_headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _verify_device(self) -> tuple[bool, str]:
+        dev_id = self.headers.get("X-Simmi-Device-Id", "").strip()
+        secret = self.headers.get("X-Simmi-Device-Secret", "").strip()
+        if not dev_id or not secret:
+            return False, ""
+        want_hash = DEVICES.get(dev_id)
+        if not want_hash:
+            return False, dev_id
+        got_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest().lower()
+        return hmac.compare_digest(got_hash, want_hash), dev_id
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/health", "/"):
+            return self._send(200, {"ok": True, "service": "simmi-token-server", "t": int(time.time())})
+        self._send(404, {"error": "not found"})
+
+    def do_HEAD(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/health", "/"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path != "/token":
+            return self._send(404, {"error": "not found"})
+
+        ip = self._client_ip()
+        ok, retry = RL.allow(f"ip:{ip}", IP_PER_MIN, 60.0)
+        if not ok:
+            return self._send(429, {"error": "rate_limited"}, {"Retry-After": str(retry)})
+
+        authed, dev_id = self._verify_device()
+        if not authed:
+            RL.allow(f"bad:{ip}", BAD_AUTH_IP_PER_MIN, 60.0)
+            return self._send(403, {"error": "forbidden"})
+
+        ok1, r1 = RL.allow(f"dev_m:{dev_id}", DEVICE_PER_MIN, 60.0)
+        ok2, r2 = RL.allow(f"dev_h:{dev_id}", DEVICE_PER_HOUR, 3600.0)
+        if not ok1 or not ok2:
+            return self._send(429, {"error": "device_rate_limited"}, {"Retry-After": str(max(r1, r2))})
+
+        if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
+            return self._send(500, {"error": "server_misconfigured"})
+
+        room = "simmi-" + secrets.token_hex(6)
+        identity = f"{dev_id}-{secrets.token_hex(3)}"
+        tok = _mint_jwt(room, identity)
+        self._send(200, {"url": LIVEKIT_URL, "token": tok, "room": room})
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8095"))
+    print(f"simmi-token-server listening on 0.0.0.0:{port} (devices={len(DEVICES)}, agent={SIMMI_AGENT_NAME})", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
