@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import struct
 import sys
 import threading
 import time
@@ -41,7 +42,7 @@ BAD_AUTH_IP_PER_MIN = int(os.environ.get("SIMMI_RL_BAD_AUTH_PER_MIN", "15"))
 MAX_WAKE_AUDIO_BYTES = 250_000
 
 _WAKE_RE = re.compile(
-    r"\b(simmi|simi|simmy|simy|sinmi|simni|sammy|semi|shimmi|shimi|cimi|seemi)\b"
+    r"\b(simmi|simi|simmy|simy|sinmi|simni|sammy|semi|summy|shimmi|shimi|cimi|seemi)\b|\bsee\s+me\b"
     r"|सिम्मी|सिमी|सिमि|सिन्मी|सिन्नी|सैमी|सीमी|सेमी|शिम्मी|शिमी",
     re.IGNORECASE,
 )
@@ -120,21 +121,40 @@ def _mint_jwt(room: str, identity: str) -> str:
     return msg + "." + _b64(sig)
 
 
+def _normalize_wav(wav_bytes: bytes, target_peak: int = 24000) -> tuple[bytes, int, float]:
+    """Peak-normalize 16-bit mono PCM WAV so quiet tablet VOICE_RECOGNITION audio transcribes cleanly."""
+    if len(wav_bytes) <= 44 or wav_bytes[:4] != b"RIFF":
+        return wav_bytes, 0, 1.0
+    n = (len(wav_bytes) - 44) // 2
+    if n <= 0:
+        return wav_bytes, 0, 1.0
+    samples = struct.unpack(f"<{n}h", wav_bytes[44:44 + n * 2])
+    peak = max((abs(s) for s in samples), default=0)
+    if peak < 120:
+        return wav_bytes, peak, 1.0
+    gain = min(24.0, target_peak / float(peak))
+    if gain <= 1.15:
+        return wav_bytes, peak, 1.0
+    scaled = [max(-32768, min(32767, int(s * gain))) for s in samples]
+    return wav_bytes[:44] + struct.pack(f"<{n}h", *scaled), peak, gain
+
+
 def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
     if not DEEPGRAM_API_KEY:
         return True, "(no_dg_key)"
+    norm_wav, peak, gain = _normalize_wav(wav_bytes)
     params = [
-        ("model", "nova-2"),
-        ("language", "hi"),
+        ("model", "nova-3"),
+        ("language", "multi"),
         ("punctuate", "false"),
-        ("keywords", "simmi:4"),
-        ("keywords", "simi:4"),
-        ("keywords", "hey simmi:4"),
+        ("keyterm", "simmi"),
+        ("keyterm", "hey simmi"),
+        ("keyterm", "simi"),
     ]
     url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(
         url,
-        data=wav_bytes,
+        data=norm_wav,
         method="POST",
         headers={
             "Authorization": f"Token {DEEPGRAM_API_KEY}",
@@ -146,6 +166,8 @@ def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
             j = json.loads(resp.read().decode("utf-8"))
         tr = j["results"]["channels"][0]["alternatives"][0].get("transcript", "").strip()
         ok = bool(_WAKE_RE.search(tr))
+        sys.stderr.write(f"wake_dg peak={peak} gain={gain:.1f}x ok={ok} tr={tr!r}\n")
+        sys.stderr.flush()
         return ok, tr
     except Exception as e:
         sys.stderr.write(f"wake_verify error: {e}\n")
@@ -154,7 +176,7 @@ def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "simmi-token-server/1.1"
+    server_version = "simmi-token-server/1.2"
 
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write(time.strftime("%Y-%m-%d %H:%M:%S ") + (fmt % args) + "\n")
@@ -192,7 +214,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/health", "/"):
-            return self._send(200, {"ok": True, "service": "simmi-token-server", "wake_verify": bool(DEEPGRAM_API_KEY), "t": int(time.time())})
+            return self._send(200, {"ok": True, "service": "simmi-token-server", "version": "1.2", "wake_verify": bool(DEEPGRAM_API_KEY), "t": int(time.time())})
         self._send(404, {"error": "not found"})
 
     def do_HEAD(self) -> None:
