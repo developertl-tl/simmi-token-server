@@ -175,184 +175,6 @@ def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
         return False, f"err:{type(e).__name__}"
 
 
-
-# --- v1.3 wake confirmation (31 Dec 2026) -------------------------------------
-# (a) fuzzy/phonetic match of any SIMMI wake variant in the first 1.5 s of the
-#     nova-3 multi transcript, or of a nova-3 Hindi transcript (only requested
-#     when the multi transcript did not match).
-# (b) on-device wake score >= 0.85 (header X-Simmi-Wake-Score) and speech present.
-import difflib as _difflib
-
-_ARABIC = {
- 'ا':'a','أ':'a','إ':'i','آ':'a','ب':'b','پ':'p','ت':'t','ٹ':'t','ث':'s','ج':'j','چ':'c','ح':'h','خ':'kh',
- 'د':'d','ڈ':'d','ذ':'z','ر':'r','ڑ':'r','ز':'z','ژ':'zh','س':'s','ش':'sh','ص':'s','ض':'z','ط':'t','ظ':'z',
- 'ع':'a','غ':'g','ف':'f','ق':'k','ک':'k','ك':'k','گ':'g','ل':'l','م':'m','ن':'n','ں':'n','و':'o','ہ':'h',
- 'ه':'h','ی':'i','ي':'i','ے':'e','ئ':'i','ة':'h','ء':'',
-}
-_DEVA_V = {'अ':'a','आ':'a','इ':'i','ई':'i','उ':'u','ऊ':'u','ए':'e','ऐ':'ai','ओ':'o','औ':'au','ऋ':'ri'}
-_DEVA_C = {'क':'k','ख':'kh','ग':'g','घ':'gh','च':'c','छ':'ch','ज':'j','झ':'jh','ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n',
- 'त':'t','थ':'th','द':'d','ध':'dh','न':'n','प':'p','फ':'ph','ब':'b','भ':'bh','म':'m','य':'y','र':'r','ल':'l','व':'v',
- 'श':'sh','ष':'sh','स':'s','ह':'h','ळ':'l'}
-_DEVA_M = {'ा':'a','ि':'i','ी':'i','ु':'u','ू':'u','े':'e','ै':'ai','ो':'o','ौ':'au','ृ':'ri','ॉ':'o','ॅ':'e'}
-_TELU_V = {'అ':'a','ఆ':'a','ఇ':'i','ఈ':'i','ఉ':'u','ఊ':'u','ఎ':'e','ఏ':'e','ఐ':'ai','ఒ':'o','ఓ':'o','ఔ':'au'}
-_TELU_C = {'క':'k','ఖ':'kh','గ':'g','ఘ':'gh','చ':'c','ఛ':'ch','జ':'j','ఝ':'jh','ట':'t','ఠ':'th','డ':'d','ఢ':'dh','ణ':'n',
- 'త':'t','థ':'th','ద':'d','ధ':'dh','న':'n','ప':'p','ఫ':'ph','బ':'b','భ':'bh','మ':'m','య':'y','ర':'r','ల':'l','వ':'v',
- 'శ':'sh','ష':'sh','స':'s','హ':'h','ళ':'l'}
-_TELU_M = {'ా':'a','ి':'i','ీ':'i','ు':'u','ూ':'u','ె':'e','ే':'e','ై':'ai','ొ':'o','ో':'o','ౌ':'au'}
-_VIRAMA = {'\u094d', '\u0c4d'}
-_SKIP = {'\u0902', '\u0901', '\u0903', '\u0c02', '\u0c03', '\u0c01'}
-
-
-def _to_latin(text: str) -> str:
-    import unicodedata
-    text = unicodedata.normalize('NFC', text or '')
-    out = []
-    chars = list(text)
-    for i, ch in enumerate(chars):
-        nxt = chars[i + 1] if i + 1 < len(chars) else ''
-        if ch in _ARABIC:
-            out.append(_ARABIC[ch])
-        elif ch in _DEVA_V or ch in _TELU_V:
-            out.append(_DEVA_V.get(ch) or _TELU_V.get(ch))
-        elif ch in _DEVA_C or ch in _TELU_C:
-            out.append(_DEVA_C.get(ch) or _TELU_C.get(ch))
-            if nxt in _DEVA_M or nxt in _TELU_M:
-                pass
-            elif nxt in _VIRAMA:
-                pass
-            else:
-                out.append('a')
-        elif ch in _DEVA_M or ch in _TELU_M:
-            out.append(_DEVA_M.get(ch) or _TELU_M.get(ch))
-        elif ch in _VIRAMA or ch in _SKIP or ('\u064b' <= ch <= '\u0652'):
-            pass
-        else:
-            out.append(ch.lower() if (ch.isalnum() or ch.isspace()) else ' ')
-    return ''.join(out)
-
-
-def _wnorm(text: str) -> str:
-    w = re.sub(r'[^a-z]', '', _to_latin(text))
-    w = w.replace('ph', 'f').replace('ck', 'k').replace('q', 'k').replace('x', 'ks').replace('z', 's').replace('c', 's').replace('w', 'v')
-    return re.sub(r'(.)\1+', r'\1', w)
-
-
-_WAKE_VARIANTS = ['simi', 'simmi', 'simmy', 'semi', 'sim me', 'see me', 'hey see me', 'hey simi', 'hey simmi',
-                  'is it', 'hey is it', 'sami', 'shimmy', 'sinmi']
-_WAKE_VN = [(v, _wnorm(v)) for v in _WAKE_VARIANTS]
-_WAKE_FILLERS = {'hey', 'hay', 'he', 'hi', 'a', 'e', 'eh'}
-WAKE_WINDOW_S = float(os.environ.get("SIMMI_WAKE_WINDOW_S", "1.5"))
-WAKE_FUZZY_THRESHOLD = float(os.environ.get("SIMMI_WAKE_FUZZY_THRESHOLD", "0.75"))
-WAKE_SCORE_MIN = float(os.environ.get("SIMMI_WAKE_SCORE_MIN", "0.85"))
-WAKE_MIN_VOICED_S = float(os.environ.get("SIMMI_WAKE_MIN_VOICED_S", "0.30"))
-
-
-def _fuzzy_wake_match(words: list, transcript: str) -> tuple[bool, str]:
-    """words: [(word, start_s)]. Looks at 1-3 word groups starting before WAKE_WINDOW_S."""
-    if words:
-        ws = [w for w, st in words if st < WAKE_WINDOW_S]
-    else:
-        ws = (transcript or '').split()
-    best = (0.0, '', '')
-    for i in range(len(ws)):
-        for n in (1, 2, 3):
-            grp = ws[i:i + n]
-            if len(grp) < n:
-                continue
-            cands = [_wnorm(''.join(grp))]
-            if n >= 2 and _to_latin(grp[0]).strip() in _WAKE_FILLERS:
-                cands.append(_wnorm(''.join(grp[1:])))
-            for g in cands:
-                if len(g) < 3:
-                    continue
-                for v, vn in _WAKE_VN:
-                    r = _difflib.SequenceMatcher(None, g, vn).ratio()
-                    if r > best[0]:
-                        best = (r, ' '.join(grp), v)
-    ok = best[0] >= WAKE_FUZZY_THRESHOLD
-    return ok, f"{best[1]}~{best[2]}:{best[0]:.2f}"
-
-
-def _voiced_seconds(wav_bytes: bytes) -> float:
-    if len(wav_bytes) <= 44 or wav_bytes[:4] != b"RIFF":
-        return 0.0
-    try:
-        sr = struct.unpack("<I", wav_bytes[24:28])[0] or 16000
-    except Exception:
-        sr = 16000
-    n = (len(wav_bytes) - 44) // 2
-    samples = struct.unpack(f"<{n}h", wav_bytes[44:44 + n * 2])
-    frame = max(1, sr // 50)
-    rms = []
-    for i in range(0, n - frame + 1, frame):
-        seg = samples[i:i + frame]
-        rms.append((sum(s * s for s in seg) / frame) ** 0.5)
-    if not rms:
-        return 0.0
-    peak = max(rms)
-    if peak < 150:
-        return 0.0
-    thr = max(200.0, peak * 0.2)
-    return sum(1 for r in rms if r >= thr) * 0.02
-
-
-def _dg_listen(wav_bytes: bytes, language: str) -> tuple[str, list]:
-    params = [
-        ("model", "nova-3"),
-        ("language", language),
-        ("punctuate", "false"),
-        ("keyterm", "simmi"),
-        ("keyterm", "hey simmi"),
-        ("keyterm", "simi"),
-    ]
-    url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(
-        url, data=wav_bytes, method="POST",
-        headers={"Authorization": f"Token {DEEPGRAM_API_KEY}", "Content-Type": "audio/wav"},
-    )
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
-        j = json.loads(resp.read().decode("utf-8"))
-    alt = j["results"]["channels"][0]["alternatives"][0]
-    words = [(w.get("word", ""), float(w.get("start", 0.0))) for w in alt.get("words", [])]
-    return alt.get("transcript", "").strip(), words
-
-
-def _verify_wake_wav2(wav_bytes: bytes, wake_score: float | None = None) -> tuple[bool, str]:
-    if not DEEPGRAM_API_KEY:
-        return True, "(no_dg_key)"
-    norm_wav, peak, gain = _normalize_wav(wav_bytes)
-    try:
-        tr, words = _dg_listen(norm_wav, "multi")
-    except Exception as e:
-        sys.stderr.write(f"wake_verify error: {e}\n")
-        sys.stderr.flush()
-        return False, f"err:{type(e).__name__}"
-    ok_a, detail = _fuzzy_wake_match(words, tr)
-    how = "multi"
-    tr_hi = ""
-    if not ok_a and not _WAKE_RE.search(tr):
-        try:
-            tr_hi, words_hi = _dg_listen(norm_wav, "hi")
-            ok_hi, detail_hi = _fuzzy_wake_match(words_hi, tr_hi)
-            if ok_hi or _WAKE_RE.search(tr_hi):
-                ok_a, detail, how = True, detail_hi, "hi"
-        except Exception as e:
-            sys.stderr.write(f"wake_verify hi error: {e}\n")
-    if not ok_a and _WAKE_RE.search(tr):
-        ok_a, detail, how = True, "legacy_regex", "multi"
-    ok_b = False
-    voiced = 0.0
-    if not ok_a and wake_score is not None and wake_score >= WAKE_SCORE_MIN:
-        voiced = _voiced_seconds(wav_bytes)
-        ok_b = voiced >= WAKE_MIN_VOICED_S
-    ok = ok_a or ok_b
-    sys.stderr.write(
-        f"wake_dg peak={peak} gain={gain:.1f}x ok={ok} a={ok_a}({how} {detail}) b={ok_b} score={wake_score} voiced={voiced:.2f}s tr={tr!r} tr_hi={tr_hi!r}\n"
-    )
-    sys.stderr.flush()
-    shown = tr if not tr_hi else f"{tr} | hi: {tr_hi}"
-    return ok, shown
-
 class Handler(BaseHTTPRequestHandler):
     server_version = "simmi-token-server/1.2"
 
@@ -392,7 +214,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/health", "/"):
-            return self._send(200, {"ok": True, "service": "simmi-token-server", "version": "1.3", "wake_verify": bool(DEEPGRAM_API_KEY), "t": int(time.time())})
+            return self._send(200, {"ok": True, "service": "simmi-token-server", "version": "1.2", "wake_verify": bool(DEEPGRAM_API_KEY), "t": int(time.time())})
         self._send(404, {"error": "not found"})
 
     def do_HEAD(self) -> None:
@@ -435,12 +257,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(body) < 1000:
                 return self._send(200, {"verified": False, "transcript": "", "reason": "short_audio"})
             t0 = time.monotonic()
-            try:
-                _ws = self.headers.get("X-Simmi-Wake-Score", "").strip()
-                wake_score = float(_ws) if _ws else None
-            except ValueError:
-                wake_score = None
-            passed, transcript = _verify_wake_wav2(body, wake_score)
+            passed, transcript = _verify_wake_wav(body)
             dt = int((time.monotonic() - t0) * 1000)
             sys.stderr.write(f"WAKE_VERIFY dev={dev_id} passed={passed} ({dt}ms) tr={transcript!r}\n")
             sys.stderr.flush()
@@ -460,7 +277,3 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8095"))
     print(f"simmi-token-server listening on 0.0.0.0:{port} (devices={len(DEVICES)}, wake_verify={bool(DEEPGRAM_API_KEY)})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
-
-
-# Offline suite calls the original name; route it to the v1.3 confirmation.
-_verify_wake_wav = _verify_wake_wav2
