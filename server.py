@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import collections
 import hashlib
+import http.client
 import hmac
 import json
 import os
@@ -139,6 +140,72 @@ def _normalize_wav(wav_bytes: bytes, target_peak: int = 24000) -> tuple[bytes, i
     return wav_bytes[:44] + struct.pack(f"<{n}h", *scaled), peak, gain
 
 
+
+_DG_LOCK = threading.Lock()
+_DG_CONN = None
+
+
+def _deepgram_listen(url: str, wav_bytes: bytes) -> dict:
+    """POST wake audio to Deepgram on a kept-alive TLS connection. Same request and checks as before."""
+    global _DG_CONN
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path + ("?" + parsed.query if parsed.query else "")
+    headers = {
+        "Authorization": f"Token {DEEPGRAM_API_KEY}",
+        "Content-Type": "audio/wav",
+        "Connection": "keep-alive",
+        "User-Agent": "simmi-token-server/1.2",
+    }
+    last_err = None
+    with _DG_LOCK:
+        for attempt in range(2):
+            try:
+                if _DG_CONN is None:
+                    _DG_CONN = http.client.HTTPSConnection(parsed.hostname, timeout=5.0)
+                _DG_CONN.request("POST", path, body=wav_bytes, headers=headers)
+                resp = _DG_CONN.getresponse()
+                body = resp.read()
+                if resp.status != 200:
+                    raise RuntimeError("deepgram status %s" % resp.status)
+                return json.loads(body.decode("utf-8"))
+            except Exception as e:
+                last_err = e
+                try:
+                    if _DG_CONN is not None:
+                        _DG_CONN.close()
+                except Exception:
+                    pass
+                _DG_CONN = None
+        raise last_err
+
+
+def _deepgram_keepalive() -> None:
+    """Keep the Deepgram TLS connection warm so wake verify does not pay a new handshake."""
+    global _DG_CONN
+    while True:
+        time.sleep(20)
+        if not DEEPGRAM_API_KEY:
+            continue
+        with _DG_LOCK:
+            try:
+                if _DG_CONN is None:
+                    _DG_CONN = http.client.HTTPSConnection("api.deepgram.com", timeout=5.0)
+                _DG_CONN.request(
+                    "GET",
+                    "/v1/projects",
+                    headers={"Authorization": "Token " + DEEPGRAM_API_KEY, "Connection": "keep-alive"},
+                )
+                resp = _DG_CONN.getresponse()
+                resp.read()
+            except Exception:
+                try:
+                    if _DG_CONN is not None:
+                        _DG_CONN.close()
+                except Exception:
+                    pass
+                _DG_CONN = None
+
+
 def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
     if not DEEPGRAM_API_KEY:
         return True, "(no_dg_key)"
@@ -152,18 +219,8 @@ def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
         ("keyterm", "simi"),
     ]
     url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(
-        url,
-        data=norm_wav,
-        method="POST",
-        headers={
-            "Authorization": f"Token {DEEPGRAM_API_KEY}",
-            "Content-Type": "audio/wav",
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            j = json.loads(resp.read().decode("utf-8"))
+        j = _deepgram_listen(url, norm_wav)
         tr = j["results"]["channels"][0]["alternatives"][0].get("transcript", "").strip()
         ok = bool(_WAKE_RE.search(tr))
         sys.stderr.write(f"wake_dg peak={peak} gain={gain:.1f}x ok={ok} tr={tr!r}\n")
@@ -275,5 +332,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8095"))
+    threading.Thread(target=_deepgram_keepalive, name="dg-keepalive", daemon=True).start()
     print(f"simmi-token-server listening on 0.0.0.0:{port} (devices={len(DEVICES)}, wake_verify={bool(DEEPGRAM_API_KEY)})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
