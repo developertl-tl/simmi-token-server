@@ -143,6 +143,8 @@ def _normalize_wav(wav_bytes: bytes, target_peak: int = 24000) -> tuple[bytes, i
 
 _DG_LOCK = threading.Lock()
 _DG_CONN = None
+_DG_LOCK_HI = threading.Lock()
+_DG_CONN_HI = None
 
 
 def _deepgram_listen(url: str, wav_bytes: bytes) -> dict:
@@ -179,6 +181,40 @@ def _deepgram_listen(url: str, wav_bytes: bytes) -> dict:
         raise last_err
 
 
+def _deepgram_listen_hi(url: str, wav_bytes: bytes) -> dict:
+    """Same as _deepgram_listen, on a second kept-alive connection for the parallel Hindi call."""
+    global _DG_CONN_HI
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path + ("?" + parsed.query if parsed.query else "")
+    headers = {
+        "Authorization": f"Token {DEEPGRAM_API_KEY}",
+        "Content-Type": "audio/wav",
+        "Connection": "keep-alive",
+        "User-Agent": "simmi-token-server/1.2",
+    }
+    last_err = None
+    with _DG_LOCK_HI:
+        for attempt in range(2):
+            try:
+                if _DG_CONN_HI is None:
+                    _DG_CONN_HI = http.client.HTTPSConnection(parsed.hostname, timeout=5.0)
+                _DG_CONN_HI.request("POST", path, body=wav_bytes, headers=headers)
+                resp = _DG_CONN_HI.getresponse()
+                body = resp.read()
+                if resp.status != 200:
+                    raise RuntimeError("deepgram status %s" % resp.status)
+                return json.loads(body.decode("utf-8"))
+            except Exception as e:
+                last_err = e
+                try:
+                    if _DG_CONN_HI is not None:
+                        _DG_CONN_HI.close()
+                except Exception:
+                    pass
+                _DG_CONN_HI = None
+        raise last_err
+
+
 def _deepgram_keepalive() -> None:
     """Keep the Deepgram TLS connection warm so wake verify does not pay a new handshake."""
     global _DG_CONN
@@ -204,9 +240,28 @@ def _deepgram_keepalive() -> None:
                 except Exception:
                     pass
                 _DG_CONN = None
+        with _DG_LOCK_HI:
+            try:
+                global _DG_CONN_HI
+                if _DG_CONN_HI is None:
+                    _DG_CONN_HI = http.client.HTTPSConnection("api.deepgram.com", timeout=5.0)
+                _DG_CONN_HI.request(
+                    "GET",
+                    "/v1/projects",
+                    headers={"Authorization": "Token " + DEEPGRAM_API_KEY, "Connection": "keep-alive"},
+                )
+                resp = _DG_CONN_HI.getresponse()
+                resp.read()
+            except Exception:
+                try:
+                    if _DG_CONN_HI is not None:
+                        _DG_CONN_HI.close()
+                except Exception:
+                    pass
+                _DG_CONN_HI = None
 
 
-def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
+def _verify_wake_wav(wav_bytes: bytes, score: float | None = None) -> tuple[bool, str]:
     if not DEEPGRAM_API_KEY:
         return True, "(no_dg_key)"
     norm_wav, peak, gain = _normalize_wav(wav_bytes)
@@ -219,28 +274,50 @@ def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
         ("keyterm", "simi"),
     ]
     url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
+    hi_params = [(k, "hi" if k == "language" else v) for k, v in params]
+    hi_url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(hi_params)
+    hi_box: dict = {}
+
+    def _hi_call() -> None:
+        try:
+            jh = _deepgram_listen_hi(hi_url, norm_wav)
+            hi_box["tr"] = jh["results"]["channels"][0]["alternatives"][0].get("transcript", "").strip()
+        except Exception as e:
+            hi_box["err"] = e
+
+    # Start Hindi in parallel so a multi miss does not pay a second sequential Deepgram call.
+    hi_thread = threading.Thread(target=_hi_call, name="dg-hi", daemon=True)
+    hi_thread.start()
     try:
         j = _deepgram_listen(url, norm_wav)
         tr = j["results"]["channels"][0]["alternatives"][0].get("transcript", "").strip()
         ok = bool(_WAKE_RE.search(tr))
         sys.stderr.write(f"wake_dg peak={peak} gain={gain:.1f}x ok={ok} tr={tr!r}\n")
         sys.stderr.flush()
-        if not ok:
-            # multi sometimes misses a real Hey SIMMI (e.g. hason me); retry once in Hindi.
-            hi_params = [(k, 'hi' if k == 'language' else v) for k, v in params]
-            hi_url = 'https://api.deepgram.com/v1/listen?' + urllib.parse.urlencode(hi_params)
-            try:
-                jh = _deepgram_listen(hi_url, norm_wav)
-                tr_hi = jh['results']['channels'][0]['alternatives'][0].get('transcript', '').strip()
-                ok_hi = bool(_WAKE_RE.search(tr_hi))
-                sys.stderr.write('wake_dg_hi ok=%s tr=%r\n' % (ok_hi, tr_hi))
-                sys.stderr.flush()
-                if ok_hi:
-                    return True, tr_hi
-            except Exception as e:
-                sys.stderr.write('wake_verify hi error: %s\n' % e)
-                sys.stderr.flush()
-        return ok, tr
+        if ok:
+            return True, tr
+        hi_thread.join(timeout=6.0)
+        if "err" in hi_box:
+            sys.stderr.write("wake_verify hi error: %s\n" % hi_box["err"])
+            sys.stderr.flush()
+            tr_hi = None
+        elif "tr" not in hi_box:
+            sys.stderr.write("wake_verify hi timeout\n")
+            sys.stderr.flush()
+            tr_hi = None
+        else:
+            tr_hi = hi_box["tr"]
+            ok_hi = bool(_WAKE_RE.search(tr_hi))
+            sys.stderr.write("wake_dg_hi ok=%s tr=%r\n" % (ok_hi, tr_hi))
+            sys.stderr.flush()
+            if ok_hi:
+                return True, tr_hi
+        # Score fallback only when both transcripts are empty and the tablet score is >= 0.99.
+        if tr == "" and tr_hi == "" and score is not None and score >= 0.99:
+            sys.stderr.write("wake_score_accept score=%.4f\n" % score)
+            sys.stderr.flush()
+            return True, ""
+        return False, tr
     except Exception as e:
         sys.stderr.write(f"wake_verify error: {e}\n")
         sys.stderr.flush()
@@ -325,13 +402,32 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length > 0 else b""
 
         transcript = ""
+        minted: dict = {}
+
+        def _mint_now() -> None:
+            room = "simmi-" + secrets.token_hex(6)
+            identity = f"{dev_id}-{secrets.token_hex(3)}"
+            minted["room"] = room
+            minted["token"] = _mint_jwt(room, identity)
+
+        mint_thread = None
         if self.headers.get("X-Simmi-Wake-Verify", "") == "1":
             if len(body) < 1000:
                 return self._send(200, {"verified": False, "transcript": "", "reason": "short_audio"})
+            # Mint the LiveKit token while Deepgram verify runs.
+            mint_thread = threading.Thread(target=_mint_now, name="mint", daemon=True)
+            mint_thread.start()
+            score = None
+            raw_score = self.headers.get("X-Simmi-Wake-Score", "").strip()
+            if raw_score:
+                try:
+                    score = float(raw_score)
+                except ValueError:
+                    score = None
             t0 = time.monotonic()
-            passed, transcript = _verify_wake_wav(body)
+            passed, transcript = _verify_wake_wav(body, score)
             dt = int((time.monotonic() - t0) * 1000)
-            sys.stderr.write(f"WAKE_VERIFY dev={dev_id} passed={passed} ({dt}ms) tr={transcript!r}\n")
+            sys.stderr.write(f"WAKE_VERIFY dev={dev_id} passed={passed} ({dt}ms) score={score} tr={transcript!r}\n")
             sys.stderr.flush()
             if not passed:
                 return self._send(200, {"verified": False, "transcript": transcript})
@@ -339,9 +435,15 @@ class Handler(BaseHTTPRequestHandler):
         if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
             return self._send(500, {"error": "server_misconfigured"})
 
-        room = "simmi-" + secrets.token_hex(6)
-        identity = f"{dev_id}-{secrets.token_hex(3)}"
-        tok = _mint_jwt(room, identity)
+        if mint_thread is not None:
+            mint_thread.join(timeout=2.0)
+        if "token" in minted:
+            room = minted["room"]
+            tok = minted["token"]
+        else:
+            _mint_now()
+            room = minted["room"]
+            tok = minted["token"]
         self._send(200, {"verified": True, "transcript": transcript, "url": LIVEKIT_URL, "token": tok, "room": room})
 
 
