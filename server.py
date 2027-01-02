@@ -427,6 +427,28 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.monotonic()
             passed, transcript = _verify_wake_wav(body, score)
             dt = int((time.monotonic() - t0) * 1000)
+            try:
+                pcm = body[44:] if body[:4] == b"RIFF" else body
+                n = len(pcm) // 2
+                samples = struct.unpack("<%dh" % n, pcm[: n * 2]) if n else ()
+                half = n // 2
+                def _rms(xs):
+                    if not xs:
+                        return 0.0
+                    return (sum(int(v) * int(v) for v in xs) / len(xs)) ** 0.5
+                sys.stderr.write(
+                    "WAKE_CLIP bytes=%d samples=%d dur=%.2fs rms_pre=%.1f rms_post=%.1f peak=%d\n"
+                    % (
+                        len(body),
+                        n,
+                        n / 16000.0,
+                        _rms(samples[:half]),
+                        _rms(samples[half:]),
+                        max((abs(v) for v in samples), default=0),
+                    )
+                )
+            except Exception as e:
+                sys.stderr.write("WAKE_CLIP stats_failed %s\n" % type(e).__name__)
             sys.stderr.write(f"WAKE_VERIFY dev={dev_id} passed={passed} ({dt}ms) score={score} tr={transcript!r}\n")
             sys.stderr.flush()
             if not passed:
