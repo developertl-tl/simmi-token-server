@@ -225,6 +225,21 @@ def _verify_wake_wav(wav_bytes: bytes) -> tuple[bool, str]:
         ok = bool(_WAKE_RE.search(tr))
         sys.stderr.write(f"wake_dg peak={peak} gain={gain:.1f}x ok={ok} tr={tr!r}\n")
         sys.stderr.flush()
+        if not ok:
+            # multi sometimes misses a real Hey SIMMI (e.g. hason me); retry once in Hindi.
+            hi_params = [(k, 'hi' if k == 'language' else v) for k, v in params]
+            hi_url = 'https://api.deepgram.com/v1/listen?' + urllib.parse.urlencode(hi_params)
+            try:
+                jh = _deepgram_listen(hi_url, norm_wav)
+                tr_hi = jh['results']['channels'][0]['alternatives'][0].get('transcript', '').strip()
+                ok_hi = bool(_WAKE_RE.search(tr_hi))
+                sys.stderr.write('wake_dg_hi ok=%s tr=%r\n' % (ok_hi, tr_hi))
+                sys.stderr.flush()
+                if ok_hi:
+                    return True, tr_hi
+            except Exception as e:
+                sys.stderr.write('wake_verify hi error: %s\n' % e)
+                sys.stderr.flush()
         return ok, tr
     except Exception as e:
         sys.stderr.write(f"wake_verify error: {e}\n")
