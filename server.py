@@ -17,6 +17,7 @@ import hashlib
 import http.client
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -122,23 +123,64 @@ def _mint_jwt(room: str, identity: str) -> str:
     return msg + "." + _b64(sig)
 
 
-def _normalize_wav(wav_bytes: bytes, target_peak: int = 24000) -> tuple[bytes, int, float]:
-    """Peak-normalize 16-bit mono PCM WAV so quiet tablet VOICE_RECOGNITION audio transcribes cleanly."""
-    if len(wav_bytes) <= 44 or wav_bytes[:4] != b"RIFF":
-        return wav_bytes, 0, 1.0
-    n = (len(wav_bytes) - 44) // 2
-    if n <= 0:
-        return wav_bytes, 0, 1.0
-    samples = struct.unpack(f"<{n}h", wav_bytes[44:44 + n * 2])
-    peak = max((abs(s) for s in samples), default=0)
-    if peak < 120:
-        return wav_bytes, peak, 1.0
-    gain = min(24.0, target_peak / float(peak))
-    if gain <= 1.15:
-        return wav_bytes, peak, 1.0
-    scaled = [max(-32768, min(32767, int(s * gain))) for s in samples]
-    return wav_bytes[:44] + struct.pack(f"<{n}h", *scaled), peak, gain
+# -3 dBFS for signed 16-bit PCM.
+WAKE_TARGET_PEAK = int(round(32767 * (10 ** (-3.0 / 20.0))))
+WAKE_MAX_GAIN = 30.0
+WAKE_MIN_PEAK = 150
+WAKE_MIN_RMS = 8.0
 
+
+def _analyze_wav(wav_bytes: bytes):
+    if len(wav_bytes) <= 44 or wav_bytes[:4] != b"RIFF":
+        return (), 0, 0.0
+    n = (len(wav_bytes) - 44) // 2
+    samples = struct.unpack(f"<{n}h", wav_bytes[44:44 + n * 2])
+    peak = max((abs(v) for v in samples), default=0)
+    rms = math.sqrt(sum(v * v for v in samples) / n) if n else 0.0
+    return samples, peak, rms
+
+
+def _is_silent(peak: int, rms: float) -> bool:
+    return peak < WAKE_MIN_PEAK or rms < WAKE_MIN_RMS
+
+
+def _normalize_wav(wav_bytes: bytes, target_peak: int = WAKE_TARGET_PEAK) -> tuple[bytes, int, float]:
+    """Single normalization pass before both Deepgram calls. Target about -3 dBFS peak."""
+    samples, peak, rms = _analyze_wav(wav_bytes)
+    if not samples or _is_silent(peak, rms):
+        return wav_bytes, peak, 1.0
+    gain = min(WAKE_MAX_GAIN, target_peak / float(peak))
+    scaled = [max(-32768, min(32767, int(round(v * gain)))) for v in samples]
+    return wav_bytes[:44] + struct.pack(f"<{len(samples)}h", *scaled) + wav_bytes[44 + len(samples) * 2:], peak, gain
+
+
+# Temporary debug capture: original incoming clips, last 20 only.
+DEBUG_CLIP_DIR = "/tmp/simmi-wake-debug"
+DEBUG_CLIP_KEEP = 20
+DEBUG_CLIPS_ENABLED = os.environ.get("SIMMI_DEBUG_WAKE_CLIPS", "1") == "1"
+_DEBUG_LOCK = threading.Lock()
+_DEBUG_SEQ = 0
+
+
+def _save_debug_clip(wav_bytes: bytes, dev_id: str) -> None:
+    global _DEBUG_SEQ
+    if not DEBUG_CLIPS_ENABLED:
+        return
+    try:
+        with _DEBUG_LOCK:
+            os.makedirs(DEBUG_CLIP_DIR, mode=0o700, exist_ok=True)
+            _DEBUG_SEQ += 1
+            dev = re.sub(r"[^A-Za-z0-9_-]", "_", dev_id)[:48]
+            name = f"{time.time_ns()}_{_DEBUG_SEQ:06d}_{dev}.wav"
+            fd = os.open(os.path.join(DEBUG_CLIP_DIR, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(wav_bytes)
+            names = sorted(n for n in os.listdir(DEBUG_CLIP_DIR) if n.endswith(".wav"))
+            for old in names[:-DEBUG_CLIP_KEEP]:
+                os.remove(os.path.join(DEBUG_CLIP_DIR, old))
+    except Exception as e:
+        sys.stderr.write("wake debug save failed: %s\n" % type(e).__name__)
+        sys.stderr.flush()
 
 
 _DG_LOCK = threading.Lock()
@@ -262,6 +304,11 @@ def _deepgram_keepalive() -> None:
 
 
 def _verify_wake_wav(wav_bytes: bytes, score: float | None = None) -> tuple[bool, str]:
+    _, raw_peak, raw_rms = _analyze_wav(wav_bytes)
+    if _is_silent(raw_peak, raw_rms):
+        sys.stderr.write("wake_silent rejected peak=%d rms=%.1f\n" % (raw_peak, raw_rms))
+        sys.stderr.flush()
+        return False, ""
     if not DEEPGRAM_API_KEY:
         return True, "(no_dg_key)"
     norm_wav, peak, gain = _normalize_wav(wav_bytes)
@@ -362,6 +409,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
+        if path == "/debug/wake-clips" and DEBUG_CLIPS_ENABLED:
+            authed, dev_id = self._verify_device()
+            if not authed:
+                return self._send(403, {"error": "forbidden"})
+            clips = []
+            suffix = "_" + re.sub(r"[^A-Za-z0-9_-]", "_", dev_id)[:48] + ".wav"
+            with _DEBUG_LOCK:
+                if os.path.isdir(DEBUG_CLIP_DIR):
+                    for name in sorted(os.listdir(DEBUG_CLIP_DIR)):
+                        if name.endswith(suffix):
+                            with open(os.path.join(DEBUG_CLIP_DIR, name), "rb") as f:
+                                clips.append({"name": name, "wav_b64": base64.b64encode(f.read()).decode("ascii")})
+            return self._send(200, {"clips": clips})
         if path in ("/health", "/"):
             return self._send(200, {"ok": True, "service": "simmi-token-server", "version": "1.2", "wake_verify": bool(DEEPGRAM_API_KEY), "t": int(time.time())})
         self._send(404, {"error": "not found"})
@@ -427,6 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.monotonic()
             passed, transcript = _verify_wake_wav(body, score)
             dt = int((time.monotonic() - t0) * 1000)
+            threading.Thread(target=_save_debug_clip, args=(body, dev_id), name="wake-debug", daemon=True).start()
             try:
                 pcm = body[44:] if body[:4] == b"RIFF" else body
                 n = len(pcm) // 2
